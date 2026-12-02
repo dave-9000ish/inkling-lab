@@ -93,6 +93,8 @@ private:
 
 class ByteWriter {
 public:
+    void reserve(size_t n) { buf_.reserve(n); }
+
     template <typename T>
     void write(const T & val) {
         const auto * p = reinterpret_cast<const uint8_t *>(&val);
@@ -227,8 +229,41 @@ inline HybridIswaState parse_state(const std::vector<uint8_t> & blob) {
     return st;
 }
 
+inline size_t kv_section_serialized_size(const KvSection & kv) {
+    size_t sz = sizeof(uint32_t) * 2; // n_stream, cell_count
+    if (kv.cell_count == 0) {
+        return sz;
+    }
+    for (const auto & m : kv.meta) {
+        sz += sizeof(int32_t) + sizeof(uint32_t) + m.seq_ids.size() * sizeof(int32_t);
+    }
+    sz += sizeof(uint32_t) * 4; // v_trans, n_layer, n_rot_k, n_rot_v
+    for (const auto & kl : kv.k_layers) {
+        sz += sizeof(int32_t) + sizeof(uint64_t) + kl.data.size();
+    }
+    for (const auto & vl : kv.v_layers) {
+        sz += sizeof(int32_t) + sizeof(uint64_t) + vl.data.size();
+    }
+    return sz;
+}
+
+inline size_t serialized_size(const HybridIswaState & st) {
+    size_t sz = sizeof(uint32_t) + sizeof(int32_t); // io_magic, header_seq_id
+    sz += kv_section_serialized_size(st.base);
+    sz += kv_section_serialized_size(st.swa);
+    sz += sizeof(uint32_t); // recr.cell_count
+    if (st.recr.cell_count > 0) {
+        for (const auto & m : st.recr.meta) {
+            sz += sizeof(int32_t) + sizeof(uint32_t) + m.seq_ids.size() * sizeof(int32_t);
+        }
+        sz += st.recr.data.size();
+    }
+    return sz;
+}
+
 inline std::vector<uint8_t> serialize_state(const HybridIswaState & st) {
     ByteWriter w;
+    w.reserve(serialized_size(st));
     w.write(st.io_magic);
     w.write(st.header_seq_id);
     write_kv_section(w, st.base);

@@ -34,6 +34,25 @@ std::string read_file_str(const std::string & path) {
     return ss.str();
 }
 
+double read_vram_used_mb() {
+    std::ifstream f("/sys/class/drm/card1/device/mem_info_vram_used");
+    if (!f) return -1.0;
+    uint64_t bytes = 0;
+    if (!(f >> bytes)) return -1.0;
+    return static_cast<double>(bytes) / (1024.0 * 1024.0);
+}
+
+bool ends_with_ikv(const std::string & p) {
+    return p.size() >= 4 && p.compare(p.size() - 4, 4, ".ikv") == 0;
+}
+
+ggml_type parse_kv_type(const std::string & s) {
+    if (s == "q8_0") return GGML_TYPE_Q8_0;
+    if (s == "q4_0") return GGML_TYPE_Q4_0;
+    if (s == "f16")  return GGML_TYPE_F16;
+    throw std::runtime_error("Unsupported --kv-type (expected q8_0, q4_0, or f16): " + s);
+}
+
 std::string resolve_repo_root() {
     char buf[4096];
     ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
@@ -55,8 +74,11 @@ struct Engine {
     const llama_vocab * vocab = nullptr;
     int32_t n_vocab = 0;
     int32_t n_batch = 2048;
+    std::vector<std::string> moe_patterns_;
+    std::vector<llama_model_tensor_buft_override> moe_overrides_;
 
-    Engine(const std::string & model_path, const std::string & backend_dir_override, uint32_t n_ctx = 16384) {
+    Engine(const std::string & model_path, const std::string & backend_dir_override,
+           uint32_t n_ctx = 16384, int ncmoe = 8, ggml_type kv_type = GGML_TYPE_Q8_0) {
         llama_log_set([](ggml_log_level level, const char * text, void *) {
             if (level >= GGML_LOG_LEVEL_WARN) {
                 std::fprintf(stderr, "%s", text);
@@ -82,16 +104,21 @@ struct Engine {
         devs[0] = dev;
         devs[1] = nullptr;
 
-        static llama_model_tensor_buft_override ovr[2];
-        ovr[0].pattern = "blk\\.[0-7]\\.ffn_.*_exps\\.";
-        ovr[0].buft = ggml_backend_cpu_buffer_type();
-        ovr[1].pattern = nullptr;
-        ovr[1].buft = nullptr;
-
         auto mparams = llama_model_default_params();
         if (dev) mparams.devices = devs;
         mparams.n_gpu_layers = 99;
-        mparams.tensor_buft_overrides = ovr;
+        if (ncmoe > 0) {
+            moe_patterns_.reserve(ncmoe);
+            moe_overrides_.reserve(ncmoe + 1);
+            for (int i = 0; i < ncmoe; ++i) {
+                moe_patterns_.push_back("blk\\." + std::to_string(i) + "\\.ffn_.*_exps\\.");
+                moe_overrides_.push_back({moe_patterns_.back().c_str(), ggml_backend_cpu_buffer_type()});
+            }
+            moe_overrides_.push_back({nullptr, nullptr});
+            mparams.tensor_buft_overrides = moe_overrides_.data();
+        } else {
+            mparams.tensor_buft_overrides = nullptr;
+        }
 
         model = llama_model_load_from_file(model_path.c_str(), mparams);
         if (!model) throw std::runtime_error("Failed to load model: " + model_path);
@@ -107,12 +134,16 @@ struct Engine {
         cparams.n_threads = 8;
         cparams.n_threads_batch = 8;
         cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
-        cparams.type_k = GGML_TYPE_Q8_0;
-        cparams.type_v = GGML_TYPE_Q8_0;
+        cparams.type_k = kv_type;
+        cparams.type_v = kv_type;
         cparams.swa_full = false;
 
         ctx = llama_init_from_model(model, cparams);
         if (!ctx) throw std::runtime_error("Failed to create llama_context");
+        double vram_mb = read_vram_used_mb();
+        if (vram_mb >= 0) {
+            std::fprintf(stderr, "[init] n_ctx=%u ncmoe=%d vram=%.1f MiB\n", n_ctx, ncmoe, vram_mb);
+        }
     }
 
     ~Engine() {
@@ -147,6 +178,8 @@ struct Engine {
 
     void decode_tokens(std::vector<llama_token> & toks) {
         size_t off = 0;
+        size_t next_log = 16384;
+        auto t0 = Clock::now();
         while (off < toks.size()) {
             int32_t chunk = static_cast<int32_t>(std::min<size_t>(n_batch, toks.size() - off));
             llama_batch batch = llama_batch_get_one(toks.data() + off, chunk);
@@ -154,6 +187,12 @@ struct Engine {
                 throw std::runtime_error("llama_decode failed");
             }
             off += chunk;
+            if (toks.size() > 8192 && (off >= next_log || off == toks.size())) {
+                double el_s = ms_since(t0) / 1000.0;
+                std::fprintf(stderr, "  [prefill] %zu / %zu tok (%.1f s, %.1f tok/s)\n",
+                             off, toks.size(), el_s, el_s > 0.0 ? off / el_s : 0.0);
+                next_log += 16384;
+            }
         }
     }
 
@@ -235,7 +274,7 @@ std::vector<llama_token> make_bos_sink_prefix(const Engine & eng, int len = 8) {
     return p;
 }
 
-ikv::Cartridge compile_file(Engine & eng, const std::string & src_path, double * out_ms = nullptr) {
+ikv::Cartridge compile_file(Engine & eng, const std::string & src_path, double * out_ms = nullptr, size_t chunk_tokens = 0) {
     std::string text = read_file_str(src_path);
     ikv::Cartridge c;
     c.src_size = text.size();
@@ -256,15 +295,36 @@ ikv::Cartridge compile_file(Engine & eng, const std::string & src_path, double *
     c.tokens = all_toks;
 
     auto sink = make_bos_sink_prefix(eng, 8);
-    std::vector<llama_token> prefill_toks = sink;
-    prefill_toks.insert(prefill_toks.end(), all_toks.begin(), all_toks.end());
-
-    eng.clear();
     auto t0 = Clock::now();
-    eng.decode_tokens(prefill_toks);
-    auto blob = eng.get_seq_blob();
-    auto raw_state = ikv::parse_state(blob);
-    c.state = ikv::strip_prefix(raw_state, static_cast<int32_t>(sink.size()));
+    if (chunk_tokens == 0 || all_toks.size() <= chunk_tokens) {
+        std::vector<llama_token> prefill_toks = sink;
+        prefill_toks.insert(prefill_toks.end(), all_toks.begin(), all_toks.end());
+        eng.clear();
+        eng.decode_tokens(prefill_toks);
+        auto raw_state = ikv::parse_state(eng.get_seq_blob());
+        c.state = ikv::strip_prefix(raw_state, static_cast<int32_t>(sink.size()));
+    } else {
+        size_t total = all_toks.size();
+        size_t n_chunks = (total + chunk_tokens - 1) / chunk_tokens;
+        for (size_t ci = 0; ci < n_chunks; ++ci) {
+            size_t beg = ci * chunk_tokens;
+            size_t end_i = std::min(total, beg + chunk_tokens);
+            std::vector<llama_token> prefill_toks = sink;
+            prefill_toks.insert(prefill_toks.end(), all_toks.begin() + beg, all_toks.begin() + end_i);
+            eng.clear();
+            eng.decode_tokens(prefill_toks);
+            auto raw_state = ikv::parse_state(eng.get_seq_blob());
+            auto chunk_state = ikv::strip_prefix(raw_state, static_cast<int32_t>(sink.size()));
+            if (ci == 0) {
+                c.state = std::move(chunk_state);
+            } else {
+                c.state = ikv::stitch(c.state, chunk_state);
+            }
+            double el_s = ms_since(t0) / 1000.0;
+            std::fprintf(stderr, "  [chunk %zu/%zu] %zu / %zu tok (%.1f s, avg %.1f tok/s)\n",
+                         ci + 1, n_chunks, end_i, total, el_s, el_s > 0.0 ? end_i / el_s : 0.0);
+        }
+    }
     if (out_ms) *out_ms = ms_since(t0);
     return c;
 }
@@ -305,38 +365,52 @@ int cmd_probe(Engine & eng) {
     return kl.top1_match && kl.kl < 1e-5 ? 0 : 1;
 }
 
-int cmd_compile(Engine & eng, const std::string & src_path, const std::string & out_path) {
+int cmd_compile(Engine & eng, const std::string & src_path, const std::string & out_path, size_t chunk_tokens) {
     double ms = 0;
-    auto c = compile_file(eng, src_path, &ms);
+    auto c = compile_file(eng, src_path, &ms, chunk_tokens);
     ikv::save_cartridge(out_path, c);
     std::ifstream f(out_path, std::ios::binary | std::ios::ate);
     size_t sz = f ? static_cast<size_t>(f.tellg()) : 0;
-    std::printf("Compiled %s -> %s (%zu tokens, %zu lines, %.1f ms, %.2f MiB, %.2f KiB/tok)\n",
+    double vram_mb = read_vram_used_mb();
+    double tok_s = ms > 0.0 ? c.tokens.size() * 1000.0 / ms : 0.0;
+    std::printf("Compiled %s -> %s (%zu tokens, %zu lines, %.1f ms [%.1f tok/s], %.2f MiB, %.2f KiB/tok, vram=%.1f MiB)\n",
                 src_path.c_str(), out_path.c_str(), c.tokens.size(),
                 c.line_to_tok.empty() ? 0 : c.line_to_tok.size() - 1,
-                ms, sz / (1024.0 * 1024.0),
-                c.tokens.empty() ? 0.0 : (sz / 1024.0) / c.tokens.size());
+                ms, tok_s, sz / (1024.0 * 1024.0),
+                c.tokens.empty() ? 0.0 : (sz / 1024.0) / c.tokens.size(),
+                vram_mb);
     return 0;
 }
 
 int cmd_bench(Engine & eng, const std::vector<std::string> & files, const std::string & question,
-              int slice_start_line, int slice_end_line) {
+              int slice_start_line, int slice_end_line,
+              const std::string & save_cartridge_path, bool skip_raw, size_t chunk_tokens) {
     std::vector<ikv::Cartridge> carts;
     for (const auto & fp : files) {
-        double cms = 0;
-        std::printf("Compiling %s...\n", fp.c_str());
-        carts.push_back(compile_file(eng, fp, &cms));
-        std::printf("  %zu tokens in %.1f ms (%.1f tok/s)\n",
-                    carts.back().tokens.size(), cms, carts.back().tokens.size() * 1000.0 / cms);
+        if (ends_with_ikv(fp)) {
+            auto tl = Clock::now();
+            std::printf("Loading %s...\n", fp.c_str());
+            carts.push_back(ikv::load_cartridge(fp));
+            std::printf("  loaded %zu tokens in %.1f ms\n", carts.back().tokens.size(), ms_since(tl));
+        } else {
+            double cms = 0;
+            std::printf("Compiling %s...\n", fp.c_str());
+            carts.push_back(compile_file(eng, fp, &cms, chunk_tokens));
+            std::printf("  %zu tokens in %.1f ms (%.1f tok/s)\n",
+                        carts.back().tokens.size(), cms, carts.back().tokens.size() * 1000.0 / cms);
+        }
+    }
+    if (!save_cartridge_path.empty() && carts.size() == 1) {
+        ikv::save_cartridge(save_cartridge_path, carts[0]);
+        std::printf("Saved cartridge -> %s\n", save_cartridge_path.c_str());
     }
 
     // Build prefix & question tokens
-    std::string prefix_str = "<|message_system|>You are a helpful coding assistant. Answer concisely based on the provided files.<|end_message|><|message_user|>";
+    std::string prefix_str = "<|message_system|>You are a helpful, accurate assistant. Answer concisely based on the provided text.<|end_message|><|message_user|>";
     auto prefix_toks = eng.tokenize(prefix_str, true);
     std::string q_str = "\n\nQuestion: " + question + "<|end_message|><|message_model|><|content_thinking|><|end_message|><|message_model|>";
     auto q_toks = eng.tokenize(q_str, false);
 
-    // 1. Baseline: raw prefill
     std::vector<llama_token> raw_toks = prefix_toks;
     if (slice_start_line > 0 && carts.size() == 1) {
         const auto & c = carts[0];
@@ -352,12 +426,18 @@ int cmd_bench(Engine & eng, const std::vector<std::string> & files, const std::s
     }
     raw_toks.insert(raw_toks.end(), q_toks.begin(), q_toks.end());
 
-    eng.clear();
-    auto t0 = Clock::now();
-    eng.decode_tokens(raw_toks);
-    double raw_ms = ms_since(t0);
-    auto logits_raw = eng.last_logits();
-    std::string raw_ans = eng.generate_greedy(48);
+    // 1. Baseline: raw prefill (optional)
+    double raw_ms = 0.0;
+    std::vector<float> logits_raw;
+    std::string raw_ans;
+    if (!skip_raw) {
+        eng.clear();
+        auto t0 = Clock::now();
+        eng.decode_tokens(raw_toks);
+        raw_ms = ms_since(t0);
+        logits_raw = eng.last_logits();
+        raw_ans = eng.generate_greedy(48);
+    }
 
     // 2. Stitched .ikv
     auto ts0 = Clock::now();
@@ -392,45 +472,89 @@ int cmd_bench(Engine & eng, const std::vector<std::string> & files, const std::s
         }
     }
     auto stitched_blob = ikv::serialize_state(state);
+    state = ikv::HybridIswaState{}; // free intermediate RAM before GPU upload
     eng.set_seq_blob(stitched_blob);
+    stitched_blob.clear();
+    stitched_blob.shrink_to_fit();
+
     std::vector<llama_token> rem = std::move(tail_prefill);
     rem.insert(rem.end(), q_toks.begin(), q_toks.end());
     eng.decode_tokens(rem);
     double stitch_ms = ms_since(ts0);
     auto logits_st = eng.last_logits();
     std::string st_ans = eng.generate_greedy(48);
-
-    auto kl = compute_kl(logits_raw, logits_st);
+    double vram_mb = read_vram_used_mb();
 
     std::printf("\n================ BENCHMARK RESULTS ================\n");
     std::printf("Total prompt tokens : %zu (files=%zu, prefix=%zu, question=%zu)\n",
                 raw_toks.size(), raw_toks.size() - prefix_toks.size() - q_toks.size(),
                 prefix_toks.size(), q_toks.size());
-    std::printf("Raw prefill TTFT    : %.1f ms\n", raw_ms);
-    std::printf(".ikv stitch TTFT    : %.1f ms (%.2fx speedup!)\n", stitch_ms, raw_ms / stitch_ms);
-    std::printf("Next-token KL       : %.6f (top-1 match: %s)\n", kl.kl, kl.top1_match ? "YES" : "NO");
-    std::printf("\n[Raw answer]     : %s\n", raw_ans.c_str());
-    std::printf("[Stitched answer]: %s\n", st_ans.c_str());
+    if (!skip_raw) {
+        auto kl = compute_kl(logits_raw, logits_st);
+        std::printf("Raw prefill TTFT    : %.1f ms\n", raw_ms);
+        std::printf(".ikv stitch TTFT    : %.1f ms (%.2fx speedup!)\n", stitch_ms, raw_ms / stitch_ms);
+        std::printf("Next-token KL       : %.6f (top-1 match: %s)\n", kl.kl, kl.top1_match ? "YES" : "NO");
+        std::printf("VRAM used           : %.1f MiB\n", vram_mb);
+        std::printf("\n[Raw answer]     : %s\n", raw_ans.c_str());
+        std::printf("[Stitched answer]: %s\n", st_ans.c_str());
+    } else {
+        std::printf(".ikv stitch TTFT    : %.1f ms (raw skipped)\n", stitch_ms);
+        std::printf("VRAM used           : %.1f MiB\n", vram_mb);
+        std::printf("\n[Stitched answer]: %s\n", st_ans.c_str());
+    }
     return 0;
 }
 
-int cmd_query(Engine & eng, const std::vector<std::string> & ikv_paths, const std::string & prompt, int max_tokens) {
+int cmd_query(Engine & eng, const std::vector<std::string> & ikv_paths, const std::string & prompt,
+              int max_tokens, bool no_think, const std::string & sys_prompt) {
     auto t0 = Clock::now();
-    std::string prefix_str = "<|message_system|>You are a helpful coding assistant.<|end_message|><|message_user|>";
+    std::string prefix_str = "<|message_system|>" + sys_prompt + "<|end_message|><|message_user|>";
     auto prefix_toks = eng.tokenize(prefix_str, true);
     eng.clear();
     eng.decode_tokens(prefix_toks);
     auto state = ikv::parse_state(eng.get_seq_blob());
+
+    double load_ms = 0.0;
+    double stitch_ms = 0.0;
     for (const auto & p : ikv_paths) {
-        auto c = ikv::load_cartridge(p);
+        auto tl = Clock::now();
+        ikv::Cartridge c = ikv::load_cartridge(p);
+        load_ms += ms_since(tl);
+        auto ts = Clock::now();
         state = ikv::stitch(state, c.state);
+        stitch_ms += ms_since(ts);
     }
-    eng.set_seq_blob(ikv::serialize_state(state));
-    auto q_toks = eng.tokenize("\n\n" + prompt + "<|end_message|><|message_model|>", false);
+
+    auto ts2 = Clock::now();
+    std::vector<uint8_t> blob = ikv::serialize_state(state);
+    uint32_t base_cells = state.base.cell_count;
+    state = ikv::HybridIswaState{}; // release before GPU upload
+    stitch_ms += ms_since(ts2);
+
+    auto tu = Clock::now();
+    eng.set_seq_blob(blob);
+    blob.clear();
+    blob.shrink_to_fit();
+    double upload_ms = ms_since(tu);
+
+    std::string q_str = "\n\n" + prompt + "<|end_message|><|message_model|>";
+    if (no_think) {
+        q_str += "<|content_thinking|><|end_message|><|message_model|>";
+    }
+    auto q_toks = eng.tokenize(q_str, false);
+    auto tq = Clock::now();
     eng.decode_tokens(q_toks);
+    double q_decode_ms = ms_since(tq);
     double ttft = ms_since(t0);
+
+    auto tg = Clock::now();
     std::string ans = eng.generate_greedy(max_tokens);
-    std::printf("[TTFT %.1f ms | %u ctx tokens]\n%s\n", ttft, state.base.cell_count + (uint32_t)q_toks.size(), ans.c_str());
+    double gen_ms = ms_since(tg);
+    double vram_mb = read_vram_used_mb();
+
+    std::printf("[load=%.1f ms | stitch=%.1f ms | upload=%.1f ms | q_decode=%.1f ms | TTFT=%.1f ms | gen=%.1f ms | ctx=%u tok | vram=%.1f MiB]\n%s\n",
+                load_ms, stitch_ms, upload_ms, q_decode_ms, ttft, gen_ms,
+                base_cells + static_cast<uint32_t>(q_toks.size()), vram_mb, ans.c_str());
     return 0;
 }
 
@@ -450,6 +574,9 @@ int main(int argc, char ** argv) {
         if (const char * env_c = std::getenv("IKV_CTX"); env_c && *env_c) {
             n_ctx = static_cast<uint32_t>(std::stoul(env_c));
         }
+        int ncmoe = 8;
+        ggml_type kv_type = GGML_TYPE_Q8_0;
+        size_t chunk_tokens = 0;
 
         std::vector<std::string> args;
         for (int i = 1; i < argc; ++i) {
@@ -460,29 +587,39 @@ int main(int argc, char ** argv) {
                 backend_dir = argv[++i];
             } else if (a == "--ctx" && i + 1 < argc) {
                 n_ctx = static_cast<uint32_t>(std::stoul(argv[++i]));
+            } else if (a == "--ncmoe" && i + 1 < argc) {
+                ncmoe = std::stoi(argv[++i]);
+            } else if (a == "--kv-type" && i + 1 < argc) {
+                kv_type = parse_kv_type(argv[++i]);
+            } else if (a == "--chunk-tokens" && i + 1 < argc) {
+                chunk_tokens = std::stoull(argv[++i]);
             } else {
                 args.push_back(std::move(a));
             }
         }
 
         if (args.empty()) {
-            std::cerr << "Usage: ikv [--model PATH] [--backend-dir PATH] [--ctx N] <probe|compile|bench|query> ...\n";
+            std::cerr << "Usage: ikv [--model PATH] [--backend-dir PATH] [--ctx N] [--ncmoe N] [--kv-type q8_0|q4_0|f16] [--chunk-tokens N] <probe|compile|bench|query> ...\n";
             return 1;
         }
         const std::string & cmd = args[0];
-        Engine eng(model_path, backend_dir, n_ctx);
+        Engine eng(model_path, backend_dir, n_ctx, ncmoe, kv_type);
 
         if (cmd == "probe") {
             return cmd_probe(eng);
         } else if (cmd == "compile" && args.size() >= 3) {
-            return cmd_compile(eng, args[1], args[2]);
+            return cmd_compile(eng, args[1], args[2], chunk_tokens);
         } else if (cmd == "bench") {
             std::vector<std::string> files;
-            std::string question = "Summarize what this code does in 2 sentences.";
+            std::string question = "Summarize what this text is about in 2 sentences.";
+            std::string save_cartridge_path;
+            bool skip_raw = false;
             int sline = 0, eline = 0;
             for (size_t i = 1; i < args.size(); ++i) {
                 const std::string & a = args[i];
                 if (a == "--question" && i + 1 < args.size()) question = args[++i];
+                else if (a == "--save-cartridge" && i + 1 < args.size()) save_cartridge_path = args[++i];
+                else if (a == "--skip-raw") skip_raw = true;
                 else if (a == "--slice" && i + 1 < args.size()) {
                     const std::string & s = args[++i];
                     auto colon = s.find(':');
@@ -495,19 +632,23 @@ int main(int argc, char ** argv) {
                 }
             }
             if (files.empty()) throw std::runtime_error("bench requires at least one file");
-            return cmd_bench(eng, files, question, sline, eline);
+            return cmd_bench(eng, files, question, sline, eline, save_cartridge_path, skip_raw, chunk_tokens);
         } else if (cmd == "query") {
             std::vector<std::string> ikvs;
             std::string prompt;
+            std::string sys_prompt = "You are a helpful, accurate assistant.";
             int max_tok = 256;
+            bool no_think = false;
             for (size_t i = 1; i < args.size(); ++i) {
                 const std::string & a = args[i];
                 if (a == "--prompt" && i + 1 < args.size()) prompt = args[++i];
                 else if (a == "--max-tokens" && i + 1 < args.size()) max_tok = std::stoi(args[++i]);
+                else if (a == "--no-think") no_think = true;
+                else if (a == "--system" && i + 1 < args.size()) sys_prompt = args[++i];
                 else ikvs.push_back(a);
             }
             if (ikvs.empty() || prompt.empty()) throw std::runtime_error("query requires .ikv files and --prompt");
-            return cmd_query(eng, ikvs, prompt, max_tok);
+            return cmd_query(eng, ikvs, prompt, max_tok, no_think, sys_prompt);
         } else {
             std::cerr << "Unknown command or missing args: " << cmd << "\n";
             return 1;

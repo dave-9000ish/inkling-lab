@@ -397,6 +397,7 @@ extern "C" {
         enum ggml_type type_v; // data type for V cache [EXPERIMENTAL]
 
         size_t moe_cache_size; // device cache in bytes for the experts kept in host memory, split among the devices like the layers, 0 = disabled [EXPERIMENTAL]
+        float  moe_cache_threshold; // ABI alignment with Unsloth b12827 libllama.so (sizeof=0xb0, swa_full@0x94)
 
         // Abort callback
         // if it returns true, execution of llama_decode() will be aborted
