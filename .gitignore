@@ -1,0 +1,16 @@
+# Downloaded models and prebuilt llama.cpp binaries
+models/
+llama.cpp/
+llama.cpp-rocm/
+
+# Built binaries and runtime caches
+ikv/ikv
+ikv/cache/
+kv-cache/
+*.gguf
+*.ikv
+
+# Python / editor artifacts
+__pycache__/
+*.pyc
+.venv/
