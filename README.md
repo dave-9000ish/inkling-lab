@@ -71,6 +71,7 @@ Tested on `AMD Radeon RX 6750 XT` (12 GB VRAM, `gfx1031`) with `--fit off --n-gp
 
 | Backend & Config | Prompt (`pp256`) | Decode (`tg64` / server) | Notes |
 |---|---|---|---|
+| **ROCm0 `96E-FF1024-Healed-Q3_K` (`-ncmoe 0`, `llama-bench`)** | **651.2 tok/s** | **53.1 tok/s** | 7.62 GiB, 96 experts (`pp2048`: `416.1 tok/s`) |
 | **ROCm0 `FF1024-Healed-Q2_K` (`-ncmoe 0`, `llama-bench`)** | **537.0 tok/s** | **56.3 tok/s** | 100% in 12 GB VRAM (`start-inkling-compressed.sh`) |
 | **ROCm0 `FF1024-Healed-Q2_K` + DSpark (`-ncmoe 0`, server)** | — | **66.8 – 83.3 tok/s** | `69.2 tok/s` JSON, `83.3 tok/s` code (`11,747 / 12,272 MB` VRAM) |
 | **ROCm0 (`-ncmoe 4`, `llama-bench`)** | **359.2 tok/s** | **38.3 tok/s** | `UD-Q3_K_XL` fastest raw bench |
@@ -112,7 +113,9 @@ For lightweight bot/automation tasks (structured JSON extraction, shopping list 
 
 ## `.ikv` Pre-Processed KV Cartridges (`ikv/`)
 
-A Linux/ROCm prototype of Eris' Zero-RoPE `.ikv` file-cartridge compiler & stitcher is in [ikv/](ikv/README.md), achieving **25.7×–59.6×** faster TTFT on file reads with `< 0.0006` KL divergence.
+A Linux/ROCm prototype of Eris' Zero-RoPE `.ikv` file-cartridge compiler & stitcher is in [ikv/](ikv/README.md), achieving **25.7×–59.6×** faster TTFT on file reads with `< 0.0006` KL divergence (and up to **403k tokens** stitched across 3 full books).
+
+Real-hardware ROCm/HIP benchmarks and RDNA2 fixes for Jake's Rust engine (`erisinky` + `inkling-ikv` PR #1) are documented in [docs/rocm-erisinky-benchmarks.md](docs/rocm-erisinky-benchmarks.md) and [docs/erisinky-rocm-fixes.patch](docs/erisinky-rocm-fixes.patch).
 
 ## Jev-Compatible Decision Classifier (`jev/` + `start-clef-flash.sh`)
 
